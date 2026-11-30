@@ -659,14 +659,16 @@
           required
         />
         <input
-          id="login-pin"
-          name="pin"
-          type="password"
-          inputmode="numeric"
-          maxlength="6"
-          class="pill-input"
-          placeholder="PIN"
-          required
+       id="login-pin"
+  name="pin"
+  type="password"
+  inputmode="numeric"
+  minlength="4"
+  maxlength="4"
+  pattern="[0-9]{4}"
+  class="pill-input"
+  placeholder="••••"
+  required
         />
         <button id="btn-login-submit" type="submit" class="btn-white-pill">LOGIN</button>
       </form>
